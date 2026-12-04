@@ -1,0 +1,44 @@
+name: probe-upload
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        run: |
+          set -uo pipefail
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+          F="$RUNNER_TEMP/probe.txt"
+          echo "hello probe" > "$F"
+          LB='https://litterbox.catbox.moe/resources/internals/api.php'
+
+          echo "=== A: 仅浏览器 UA ==="
+          curl -sS -A "$UA" -F 'reqtype=fileupload' -F 'time=1h' -F "fileToUpload=@$F" "$LB" | head -c 200; echo
+
+          echo "=== B: UA + Origin/Referer ==="
+          curl -sS -A "$UA" -H 'Origin: https://litterbox.catbox.moe' -H 'Referer: https://litterbox.catbox.moe/' \
+            -F 'reqtype=fileupload' -F 'time=1h' -F "fileToUpload=@$F" "$LB" | head -c 200; echo
+
+          echo "=== C: curl 默认 UA ==="
+          curl -sS -F 'reqtype=fileupload' -F 'time=1h' -F "fileToUpload=@$F" "$LB" | head -c 200; echo
+
+          echo "=== D: UA + time=72h ==="
+          curl -sS -A "$UA" -F 'reqtype=fileupload' -F 'time=72h' -F "fileToUpload=@$F" "$LB" | head -c 200; echo
+
+          echo "=== E: UA + userhash 空值 ==="
+          curl -sS -A "$UA" -F 'reqtype=fileupload' -F 'userhash=' -F 'time=1h' -F "fileToUpload=@$F" "$LB" | head -c 200; echo
+
+          echo "=== F: 首页可达性 ==="
+          curl -sS -o /dev/null -w 'litterbox homepage http=%{http_code}\n' -A "$UA" https://litterbox.catbox.moe/
+
+          echo "=== G: catbox 永久 ==="
+          curl -sS --max-time 60 -A "$UA" -F 'reqtype=fileupload' -F "fileToUpload=@$F" https://catbox.moe/user/api.php | head -c 200; echo
+
+          echo "=== H: tmpfiles（对照组） ==="
+          curl -sS --max-time 60 -A "$UA" -F "file=@$F" https://tmpfiles.org/api/v1/upload | head -c 300; echo
+
+          echo "=== I: 出口 IP / ASN ==="
+          curl -sS --max-time 20 https://ipinfo.io/json | head -c 300; echo
