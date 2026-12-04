@@ -1,0 +1,398 @@
+name: Compile (Ubuntu 24.04)
+
+# 源码包（通常是 litterbox 直链）→ 解压 → 按项目类型用固定工具链编译 → 打包产物并上传
+# 到 litterbox，返回一个可远程下载的直链。
+#
+# 设计约束：工作流**不会执行源码包里的任何脚本**，只调用 cmake / cargo 这两条固定命令，
+# 参数来自输入框。项目类型只支持 cmake 与 rust，未知类型直接拒绝。
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_url:
+        description: '源码包直链（ZIP / tar.gz / tar.xz，推荐 litterbox 直链）'
+        required: true
+        type: string
+      project_type:
+        description: '项目类型：auto 按 CMakeLists.txt / Cargo.toml 自动判定'
+        required: true
+        type: choice
+        options:
+          - auto
+          - cmake
+          - rust
+        default: auto
+      request_id:
+        description: '本次编译请求的唯一 ID，留空则使用 run_id'
+        required: false
+        type: string
+        default: ''
+      src_name:
+        description: '源码包保存文件名，留空则从 URL 推断'
+        required: false
+        type: string
+        default: ''
+      build_args:
+        description: '额外构建参数：cmake 追加到配置阶段（如 -DCMAKE_TOOLCHAIN_FILE=...），rust 追加到 cargo build（如 --features foo）'
+        required: false
+        type: string
+        default: ''
+      out_dir:
+        description: '产物目录（相对工程根），留空按类型默认：cmake=build，rust=target/release'
+        required: false
+        type: string
+        default: ''
+      keep_hours:
+        description: 'litterbox 产物保留时长'
+        required: false
+        type: choice
+        options:
+          - 1h
+          - 12h
+          - 24h
+          - 72h
+        default: 72h
+
+run-name: "Ubuntu 24.04 • ${{ inputs.project_type }} • ${{ inputs.request_id || github.run_id }}"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build on Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      REQUEST_ID: ${{ inputs.request_id || github.run_id }}
+      SRC_URL: ${{ inputs.src_url }}
+      SRC_NAME: ${{ inputs.src_name }}
+      PROJECT_TYPE_SELECTED: ${{ inputs.project_type }}
+      BUILD_ARGS: ${{ inputs.build_args }}
+      OUT_DIR: ${{ inputs.out_dir }}
+      KEEP_HOURS: ${{ inputs.keep_hours }}
+      CI: 'true'
+
+    steps:
+      - name: Runner info
+        run: |
+          set -uo pipefail
+          echo "request_id : $REQUEST_ID"
+          echo "os         : $(grep -E '^PRETTY_NAME' /etc/os-release | cut -d= -f2- | tr -d '\"')"
+          echo "kernel     : $(uname -r)"
+          echo "cmake      : $(cmake --version 2>/dev/null | head -n1 || echo '未安装')"
+          echo "gcc        : $(gcc --version 2>/dev/null | head -n1 || echo '未安装')"
+          echo "cargo      : $(cargo --version 2>/dev/null || echo '未安装')"
+
+      - name: Download source package
+        run: |
+          set -euo pipefail
+          : "${SRC_URL:?缺少必填输入 src_url}"
+
+          work="$RUNNER_TEMP/in"
+          mkdir -p "$work"
+
+          name="$SRC_NAME"
+          if [[ -z "$name" ]]; then
+            name="$(basename "${SRC_URL%%\?*}")"
+            name="${name:-project.zip}"
+          fi
+
+          echo "下载 $SRC_URL"
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
+            -o "$work/$name" "$SRC_URL"
+
+          bytes="$(stat -c%s "$work/$name")"
+          echo "已下载 $name（$(du -h "$work/$name" | cut -f1)，$bytes 字节）"
+          if (( bytes > 104857600 )); then
+            echo "源码包超过 100 MiB 上限" >&2
+            exit 1
+          fi
+          echo "PKG=$work/$name" >> "$GITHUB_ENV"
+
+      - name: Extract source package
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/src"
+          mkdir -p "$dest"
+
+          mime="$(file -b --mime-type "$PKG")"
+          echo "包类型: $mime"
+
+          case "$mime" in
+            application/zip) unzip -q "$PKG" -d "$dest" ;;
+            application/gzip|application/x-gzip) tar -xzf "$PKG" -C "$dest" --no-same-owner ;;
+            application/x-xz) tar -xJf "$PKG" -C "$dest" --no-same-owner ;;
+            application/x-tar) tar -xf "$PKG" -C "$dest" --no-same-owner ;;
+            *)
+              echo "不支持的包类型: $mime（支持 zip / tar.gz / tar.xz）" >&2
+              exit 1
+              ;;
+          esac
+
+          # 压缩包只有一个顶层目录时自动展开（对齐 GitHub Download ZIP 的习惯）
+          mapfile -t top < <(find "$dest" -mindepth 1 -maxdepth 1 | sort)
+          root="$dest"
+          if [[ ${#top[@]} -eq 1 && -d "${top[0]}" ]]; then
+            root="${top[0]}"
+          fi
+
+          echo "解压根目录: $root"
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+          ls -la "$root" | head -n 40
+
+      - name: Detect project type
+        id: detect
+        run: |
+          set -euo pipefail
+          root="$ROOT"
+          type="$PROJECT_TYPE_SELECTED"
+
+          if [[ "$type" == "auto" ]]; then
+            if [[ -f "$root/CMakeLists.txt" ]]; then
+              type=cmake
+            elif [[ -f "$root/Cargo.toml" ]]; then
+              type=rust
+            else
+              # 再往下找一层，兼容 monorepo 布局
+              local_cmake="$(find "$root" -maxdepth 3 -name CMakeLists.txt -type f | head -n1 || true)"
+              local_cargo="$(find "$root" -maxdepth 3 -name Cargo.toml -type f | head -n1 || true)"
+              if [[ -n "$local_cmake" ]]; then
+                type=cmake
+                root="$(dirname "$local_cmake")"
+              elif [[ -n "$local_cargo" ]]; then
+                type=rust
+                root="$(dirname "$local_cargo")"
+              fi
+            fi
+          fi
+
+          case "$type" in
+            cmake)
+              [[ -f "$root/CMakeLists.txt" ]] || { echo "指定为 cmake，但工程根目录没有 CMakeLists.txt" >&2; exit 1; }
+              ;;
+            rust)
+              [[ -f "$root/Cargo.toml" ]] || { echo "指定为 rust，但工程根目录没有 Cargo.toml" >&2; exit 1; }
+              ;;
+            *)
+              echo "无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）" >&2
+              echo "当前支持：cmake、rust。可手动指定 project_type。" >&2
+              ls -la "$root" >&2
+              exit 1
+              ;;
+          esac
+
+          echo "项目类型: $type"
+          echo "工程根目录: $root"
+          echo "type=$type" >> "$GITHUB_OUTPUT"
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+          echo "PROJECT_TYPE_RESOLVED=$type" >> "$GITHUB_ENV"
+
+      - name: Build (cmake)
+        if: steps.detect.outputs.type == 'cmake'
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          command -v cmake >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq cmake; }
+          command -v c++ >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential; }
+
+          root="$ROOT"
+          log="$GITHUB_WORKSPACE/build.log"
+          : > "$log"
+
+          echo "cmake: $(cmake --version | head -n1)"
+          echo "compiler: $(c++ --version | head -n1)"
+
+          set +e
+          {
+            echo "::group::cmake configure"
+            cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release ${BUILD_ARGS:-}
+            echo "::endgroup::"
+            echo "::group::cmake build"
+            cmake --build "$root/build" --config Release --parallel "$(nproc)"
+            echo "::endgroup::"
+          } 2>&1 | tee -a "$log"
+          status=${PIPESTATUS[0]}
+          set -e
+
+          if (( status != 0 )); then
+            tail_text="$(tail -n 15 "$log" | tr '\n' '|' | sed 's/::/%3A%3A/g')"
+            echo "::error title=cmake 构建失败 (exit $status)::$tail_text"
+            exit "$status"
+          fi
+
+      - name: Build (rust)
+        if: steps.detect.outputs.type == 'rust'
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+
+          root="$ROOT"
+          log="$GITHUB_WORKSPACE/build.log"
+          : > "$log"
+
+          echo "cargo: $(cargo --version)"
+          echo "rustc: $(rustc --version)"
+
+          set +e
+          {
+            echo "::group::cargo build"
+            cargo build --release --manifest-path "$root/Cargo.toml" ${BUILD_ARGS:-}
+            echo "::endgroup::"
+          } 2>&1 | tee -a "$log"
+          status=${PIPESTATUS[0]}
+          set -e
+
+          if (( status != 0 )); then
+            tail_text="$(tail -n 15 "$log" | tr '\n' '|' | sed 's/::/%3A%3A/g')"
+            echo "::error title=cargo 构建失败 (exit $status)::$tail_text"
+            exit "$status"
+          fi
+
+      - name: Collect build output
+        run: |
+          set -euo pipefail
+          root="$ROOT"
+          type="$PROJECT_TYPE_RESOLVED"
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$stage"
+          count=0
+
+          if [[ -n "$OUT_DIR" ]]; then
+            [[ -d "$root/$OUT_DIR" ]] || { echo "指定的产物目录不存在: $OUT_DIR" >&2; exit 1; }
+            cp -a "$root/$OUT_DIR/." "$stage/"
+            echo "打包指定目录: $OUT_DIR"
+          elif [[ "$type" == "rust" ]]; then
+            rel_dir="$(find "$root/target" -maxdepth 2 -type d -name release 2>/dev/null | head -n1 || true)"
+            [[ -n "$rel_dir" ]] || { echo "未找到 target/release，构建可能没有产出" >&2; exit 1; }
+            echo "打包目录: ${rel_dir#"$root"/}"
+            mkdir -p "$stage/bin"
+            # 只取 release 顶层文件（可执行文件、so/dylib、pdb），跳过 deps/build/incremental
+            find "$rel_dir" -maxdepth 1 -type f ! -name '*.d' -print0 |
+              while IFS= read -r -d '' f; do
+                cp -a "$f" "$stage/bin/"
+              done
+          else
+            build_dir="$root/build"
+            [[ -d "$build_dir" ]] || { echo "未找到 build 目录" >&2; exit 1; }
+            mkdir -p "$stage/bin"
+            # 只收集可执行文件与库，剔除 CMakeFiles、对象文件和缓存
+            while IFS= read -r -d '' f; do
+              rel="${f#"$build_dir"/}"
+              mkdir -p "$stage/bin/$(dirname "$rel")"
+              cp -a "$f" "$stage/bin/$rel"
+              count=$((count + 1))
+            done < <(
+              find "$build_dir" -type f \
+                \( -name '*.so' -o -name '*.so.*' -o -name '*.a' -o -name '*.dylib' \
+                   -o -name '*.exe' -o -name '*.dll' -o -name '*.lib' \) \
+                -not -path '*/CMakeFiles/*' -print0 2>/dev/null
+              # Linux 上产物常常没有扩展名，用可执行位兜底
+              find "$build_dir" -type f -perm -u+x ! -name '*.*' \
+                -not -path '*/CMakeFiles/*' -print0 2>/dev/null
+            )
+            echo "收集到 $count 个库文件 + 若干可执行文件"
+            if [[ -z "$(ls -A "$stage/bin" 2>/dev/null)" ]]; then
+              echo "::warning title=未匹配到产物::回退为打包整个 build 目录（排除 CMakeFiles）"
+              rmdir "$stage/bin" 2>/dev/null || true
+              mkdir -p "$stage/build"
+              tar -C "$build_dir" -cf - --exclude=CMakeFiles . | tar -C "$stage/build" -xf -
+            fi
+          fi
+
+          [[ -f "$GITHUB_WORKSPACE/build.log" ]] && cp "$GITHUB_WORKSPACE/build.log" "$stage/build.log"
+          {
+            echo "request_id=$REQUEST_ID"
+            echo "project_type=$type"
+            echo "runner=$RUNNER_OS $RUNNER_ARCH"
+            echo "run=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$stage/BUILD-INFO.txt"
+
+          if [[ -z "$(ls -A "$stage" 2>/dev/null)" ]]; then
+            echo "产物目录为空，没有可打包的内容" >&2
+            exit 1
+          fi
+
+          zip_name="${REQUEST_ID}-ubuntu-${type}.zip"
+          ( cd "$stage" && zip -qr "$GITHUB_WORKSPACE/$zip_name" . )
+
+          echo "ZIP=$GITHUB_WORKSPACE/$zip_name" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=$zip_name" >> "$GITHUB_ENV"
+          echo "ZIP_SIZE=$(du -h "$GITHUB_WORKSPACE/$zip_name" | cut -f1)" >> "$GITHUB_ENV"
+          echo "产物包: $zip_name（$(du -h "$GITHUB_WORKSPACE/$zip_name" | cut -f1)）"
+
+      - name: Upload to litterbox
+        run: |
+          set -euo pipefail
+          endpoint="https://litterbox.catbox.moe/resources/internals/api.php"
+
+          echo "上传 $ZIP_NAME 到 litterbox（保留 $KEEP_HOURS）"
+          resp="$(curl -sS --retry 2 --retry-delay 3 --max-time 900 \
+            -F "reqtype=fileupload" \
+            -F "time=$KEEP_HOURS" \
+            -F "fileToUpload=@$ZIP" \
+            "$endpoint" || true)"
+          printf 'litterbox 返回: %s\n' "${resp:-<空>}"
+
+          if [[ "$resp" =~ ^https?://[^[:space:]]+$ ]]; then
+            echo "DOWNLOAD_URL=$resp" >> "$GITHUB_ENV"
+            printf '%s\n' "$resp" > "$GITHUB_WORKSPACE/output-url.txt"
+          else
+            echo "::warning title=litterbox 上传失败::返回内容：${resp:-<空>}（产物仍可从 Artifacts 下载）"
+            echo "DOWNLOAD_URL=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload artifact backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: output-${{ env.REQUEST_ID }}-ubuntu
+          path: |
+            ${{ env.ZIP }}
+            build.log
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Publish summary
+        if: always()
+        run: |
+          set -uo pipefail
+          status='${{ job.status }}'
+          {
+            echo "### Ubuntu 24.04 编译结果"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 请求 ID | \`$REQUEST_ID\` |"
+            echo "| 项目类型 | ${PROJECT_TYPE_RESOLVED:-未判定} |"
+            echo "| 状态 | $status |"
+            echo "| 源码包 | ${SRC_URL:-（未提供）} |"
+            echo "| 产物包 | \`${ZIP_NAME:-未生成}\` ${ZIP_SIZE:+（$ZIP_SIZE）} |"
+            echo "| 远程下载链接 | ${DOWNLOAD_URL:-（未生成，请用 Artifacts）} |"
+            echo
+            if [[ -n "${DOWNLOAD_URL:-}" ]]; then
+              echo "**下载：** <$DOWNLOAD_URL>（litterbox，保留 $KEEP_HOURS）"
+              echo
+            fi
+            echo "备用下载：本次运行页底部 \`output-$REQUEST_ID-ubuntu\` Artifacts（保留 7 天）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$status" != 'success' ]]; then
+            {
+              echo
+              echo "#### 构建日志（尾部 60 行）"
+              echo '```'
+              if [[ -f "$GITHUB_WORKSPACE/build.log" ]]; then
+                tail -n 60 "$GITHUB_WORKSPACE/build.log"
+              else
+                echo "（未找到构建日志，可能失败于下载/解压/类型判定阶段）"
+              fi
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

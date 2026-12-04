@@ -1,0 +1,405 @@
+name: Compile (Windows)
+
+# 源码包（通常是 litterbox 直链）→ 解压 → 按项目类型用固定工具链编译 → 打包产物并上传
+# 到 litterbox，返回一个可远程下载的直链。
+#
+# 设计约束：工作流**不会执行源码包里的任何脚本**，只调用 cmake / cargo 这两条固定命令，
+# 参数来自输入框。项目类型只支持 cmake 与 rust，未知类型直接拒绝。
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_url:
+        description: '源码包直链（ZIP / tar.gz / tar.xz，推荐 litterbox 直链）'
+        required: true
+        type: string
+      project_type:
+        description: '项目类型：auto 按 CMakeLists.txt / Cargo.toml 自动判定'
+        required: true
+        type: choice
+        options:
+          - auto
+          - cmake
+          - rust
+        default: auto
+      request_id:
+        description: '本次编译请求的唯一 ID，留空则使用 run_id'
+        required: false
+        type: string
+        default: ''
+      src_name:
+        description: '源码包保存文件名，留空则从 URL 推断'
+        required: false
+        type: string
+        default: ''
+      build_args:
+        description: '额外构建参数：cmake 追加到配置阶段（如 -DCMAKE_TOOLCHAIN_FILE=...），rust 追加到 cargo build（如 --features foo）'
+        required: false
+        type: string
+        default: ''
+      out_dir:
+        description: '产物目录（相对工程根），留空按类型默认：cmake=build，rust=target\\release'
+        required: false
+        type: string
+        default: ''
+      keep_hours:
+        description: 'litterbox 产物保留时长'
+        required: false
+        type: choice
+        options:
+          - 1h
+          - 12h
+          - 24h
+          - 72h
+        default: 72h
+
+run-name: "Windows • ${{ inputs.project_type }} • ${{ inputs.request_id || github.run_id }}"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build on Windows Server 2025
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      REQUEST_ID: ${{ inputs.request_id || github.run_id }}
+      SRC_URL: ${{ inputs.src_url }}
+      SRC_NAME: ${{ inputs.src_name }}
+      PROJECT_TYPE_SELECTED: ${{ inputs.project_type }}
+      BUILD_ARGS: ${{ inputs.build_args }}
+      OUT_DIR: ${{ inputs.out_dir }}
+      KEEP_HOURS: ${{ inputs.keep_hours }}
+      CI: 'true'
+
+    steps:
+      - name: Runner info
+        run: |
+          "request_id : $env:REQUEST_ID"
+          "os         : $([System.Environment]::OSVersion.VersionString)"
+          "arch       : $env:RUNNER_ARCH"
+          "cmake      : $((cmake --version 2>&1 | Select-Object -First 1) -join '')"
+          "cargo      : $((cargo --version 2>&1 | Select-Object -First 1) -join '')"
+
+      - name: Download source package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:SRC_URL) { throw '缺少必填输入 src_url' }
+
+          $work = Join-Path $env:RUNNER_TEMP 'in'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+          $name = $env:SRC_NAME
+          if (-not $name) {
+            $name = [IO.Path]::GetFileName(($env:SRC_URL -split '\?')[0])
+            if (-not $name) { $name = 'project.zip' }
+          }
+          $pkg = Join-Path $work $name
+
+          "下载 $env:SRC_URL"
+          & curl.exe -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 -o $pkg $env:SRC_URL
+          if ($LASTEXITCODE -ne 0) { throw "下载失败（curl exit $LASTEXITCODE）" }
+
+          $bytes = (Get-Item -LiteralPath $pkg).Length
+          "已下载 $name（$([math]::Round($bytes / 1MB, 2)) MiB）"
+          if ($bytes -gt 100MB) { throw '源码包超过 100 MiB 上限' }
+
+          "PKG=$pkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Extract source package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'src'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+          # 用魔数判断格式，不依赖扩展名
+          $fs = [IO.File]::OpenRead($env:PKG)
+          $magic = New-Object byte[] 4
+          $null = $fs.Read($magic, 0, 4)
+          $fs.Close()
+
+          $isZip = ($magic[0] -eq 0x50 -and $magic[1] -eq 0x4B)
+          $isGz  = ($magic[0] -eq 0x1F -and $magic[1] -eq 0x8B)
+          $isXz  = ($magic[0] -eq 0xFD -and $magic[1] -eq 0x37 -and $magic[2] -eq 0x7A)
+
+          if ($isZip) {
+            "包类型: zip"
+            Expand-Archive -LiteralPath $env:PKG -DestinationPath $dest -Force
+          }
+          elseif ($isGz -or $isXz) {
+            "包类型: $(if ($isGz) { 'gzip' } else { 'xz' }) tar"
+            & tar.exe -xf $env:PKG -C $dest
+            if ($LASTEXITCODE -ne 0) { throw "解压失败（tar exit $LASTEXITCODE）" }
+          }
+          else {
+            throw '不支持的包类型（支持 zip / tar.gz / tar.xz）'
+          }
+
+          # 压缩包只有一个顶层目录时自动展开
+          $top = @(Get-ChildItem -LiteralPath $dest -Force)
+          $root = $dest
+          if ($top.Count -eq 1 -and $top[0].PSIsContainer) { $root = $top[0].FullName }
+
+          "解压根目录: $root"
+          Get-ChildItem -LiteralPath $root -Force | Select-Object -First 30 | ForEach-Object { "  $($_.Name)" }
+          "ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Detect project type
+        id: detect
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:ROOT
+          $type = $env:PROJECT_TYPE_SELECTED
+
+          if ($type -eq 'auto') {
+            if (Test-Path -LiteralPath (Join-Path $root 'CMakeLists.txt')) {
+              $type = 'cmake'
+            }
+            elseif (Test-Path -LiteralPath (Join-Path $root 'Cargo.toml')) {
+              $type = 'rust'
+            }
+            else {
+              # 再往下找三层，兼容 monorepo 布局
+              $c = Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -Filter 'CMakeLists.txt' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              $r = Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -Filter 'Cargo.toml' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($c) { $type = 'cmake'; $root = $c.DirectoryName }
+              elseif ($r) { $type = 'rust'; $root = $r.DirectoryName }
+            }
+          }
+
+          switch ($type) {
+            'cmake' {
+              if (-not (Test-Path -LiteralPath (Join-Path $root 'CMakeLists.txt'))) { throw '指定为 cmake，但工程根目录没有 CMakeLists.txt' }
+            }
+            'rust' {
+              if (-not (Test-Path -LiteralPath (Join-Path $root 'Cargo.toml'))) { throw '指定为 rust，但工程根目录没有 Cargo.toml' }
+            }
+            default {
+              Get-ChildItem -LiteralPath $root -Force | ForEach-Object { "  $($_.Name)" }
+              throw '无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）。当前支持：cmake、rust。'
+            }
+          }
+
+          "项目类型: $type"
+          "工程根目录: $root"
+          "type=$type" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PROJECT_TYPE_RESOLVED=$type" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build (cmake)
+        if: steps.detect.outputs.type == 'cmake'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:ROOT
+          $log = Join-Path $env:GITHUB_WORKSPACE 'build.log'
+          Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+
+          "cmake: $((cmake --version | Select-Object -First 1) -join '')"
+          & cmake --version | Out-File -FilePath $log -Encoding utf8
+
+          $configureArgs = @('-S', $root, '-B', (Join-Path $root 'build'), '-DCMAKE_BUILD_TYPE=Release')
+          if ($env:BUILD_ARGS) { $configureArgs += @($env:BUILD_ARGS -split '\s+' | Where-Object { $_ }) }
+
+          Write-Output '::group::cmake configure'
+          & cmake @configureArgs 2>&1 | Tee-Object -FilePath $log -Append
+          $code = $LASTEXITCODE
+          Write-Output '::endgroup::'
+          if ($code -ne 0) {
+            $tail = ((Get-Content -LiteralPath $log -Tail 15) -join ' | ') -replace '::', '%3A%3A'
+            "::error title=cmake 配置失败 (exit $code)::$tail"
+            throw "cmake configure 失败（exit $code）"
+          }
+
+          Write-Output '::group::cmake build'
+          & cmake --build (Join-Path $root 'build') --config Release --parallel 2>&1 | Tee-Object -FilePath $log -Append
+          $code = $LASTEXITCODE
+          Write-Output '::endgroup::'
+          if ($code -ne 0) {
+            $tail = ((Get-Content -LiteralPath $log -Tail 15) -join ' | ') -replace '::', '%3A%3A'
+            "::error title=cmake 构建失败 (exit $code)::$tail"
+            throw "cmake build 失败（exit $code）"
+          }
+
+      - name: Build (rust)
+        if: steps.detect.outputs.type == 'rust'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:ROOT
+          $log = Join-Path $env:GITHUB_WORKSPACE 'build.log'
+          Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'runner 上找不到 cargo' }
+
+          "cargo: $((cargo --version) -join '')"
+          & cargo --version | Out-File -FilePath $log -Encoding utf8
+
+          $cargoArgs = @('build', '--release', '--manifest-path', (Join-Path $root 'Cargo.toml'))
+          if ($env:BUILD_ARGS) { $cargoArgs += @($env:BUILD_ARGS -split '\s+' | Where-Object { $_ }) }
+
+          Write-Output '::group::cargo build'
+          & cargo @cargoArgs 2>&1 | Tee-Object -FilePath $log -Append
+          $code = $LASTEXITCODE
+          Write-Output '::endgroup::'
+
+          if ($code -ne 0) {
+            $tail = ((Get-Content -LiteralPath $log -Tail 15) -join ' | ') -replace '::', '%3A%3A'
+            "::error title=cargo 构建失败 (exit $code)::$tail"
+            throw "cargo build 失败（exit $code）"
+          }
+
+      - name: Collect build output
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:ROOT
+          $type = $env:PROJECT_TYPE_RESOLVED
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          if ($env:OUT_DIR) {
+            $src = Join-Path $root $env:OUT_DIR
+            if (-not (Test-Path -LiteralPath $src -PathType Container)) { throw "指定的产物目录不存在: $($env:OUT_DIR)" }
+            Copy-Item -Path (Join-Path $src '*') -Destination $stage -Recurse -Force
+            "打包指定目录: $($env:OUT_DIR)"
+          }
+          elseif ($type -eq 'rust') {
+            $candidates = @(Get-ChildItem -LiteralPath (Join-Path $root 'target') -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -eq 'release' })
+            if ($candidates.Count -eq 0) { throw '未找到 target\release，构建可能没有产出' }
+            $relDir = $candidates[0].FullName
+            "打包目录: $($relDir.Substring($root.Length).TrimStart('\'))"
+            $bin = Join-Path $stage 'bin'
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            Get-ChildItem -LiteralPath $relDir -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -ne '.d' } |
+              ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $bin -Force }
+          }
+          else {
+            $buildDir = Join-Path $root 'build'
+            if (-not (Test-Path -LiteralPath $buildDir -PathType Container)) { throw '未找到 build 目录' }
+            $bin = Join-Path $stage 'bin'
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exts = @('.exe', '.dll', '.lib', '.pdb', '.a', '.so', '.dylib')
+            $files = @(Get-ChildItem -LiteralPath $buildDir -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $exts -contains $_.Extension.ToLower() -and $_.FullName -notmatch '\\CMakeFiles\\' })
+            foreach ($f in $files) {
+              $rel = $f.FullName.Substring($buildDir.Length).TrimStart('\')
+              $target = Join-Path $bin (Split-Path $rel -Parent)
+              New-Item -ItemType Directory -Force -Path $target | Out-Null
+              Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+            }
+            "收集到 $($files.Count) 个可执行文件/库"
+
+            if (-not (Get-ChildItem -LiteralPath $bin -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+              "::warning title=未匹配到产物::回退为打包整个 build 目录（排除 CMakeFiles）"
+              Remove-Item -LiteralPath $bin -Recurse -Force -ErrorAction SilentlyContinue
+              $target = Join-Path $stage 'build'
+              New-Item -ItemType Directory -Force -Path $target | Out-Null
+              & robocopy $buildDir $target /E /XD CMakeFiles /NFL /NDL /NJH /NJS /NP | Out-Null
+              if ($LASTEXITCODE -ge 8) { throw "robocopy 失败（exit $LASTEXITCODE）" }
+              $global:LASTEXITCODE = 0
+            }
+          }
+
+          $log = Join-Path $env:GITHUB_WORKSPACE 'build.log'
+          if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination (Join-Path $stage 'build.log') -Force }
+          @(
+            "request_id=$env:REQUEST_ID"
+            "project_type=$type"
+            "runner=$env:RUNNER_OS $env:RUNNER_ARCH"
+            "run=https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            "built_at=$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+          ) | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt') -Encoding utf8
+
+          if (-not (Get-ChildItem -LiteralPath $stage -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            throw '产物目录为空，没有可打包的内容'
+          }
+
+          $zipName = "$($env:REQUEST_ID)-windows-$type.zip"
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE $zipName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $sizeMb = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
+          "ZIP=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ZIP_SIZE=$sizeMb MiB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "产物包: $zipName（$sizeMb MiB）"
+
+      - name: Upload to litterbox
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $endpoint = 'https://litterbox.catbox.moe/resources/internals/api.php'
+
+          "上传 $env:ZIP_NAME 到 litterbox（保留 $env:KEEP_HOURS）"
+          $resp = & curl.exe -sS --retry 2 --retry-delay 3 --max-time 900 `
+            -F 'reqtype=fileupload' `
+            -F "time=$($env:KEEP_HOURS)" `
+            -F "fileToUpload=@$($env:ZIP)" `
+            $endpoint
+          $resp = ($resp | Out-String).Trim()
+          "litterbox 返回: $resp"
+
+          if ($resp -match '^https?://\S+$') {
+            "DOWNLOAD_URL=$resp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Set-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'output-url.txt') -Value $resp -Encoding utf8
+          }
+          else {
+            "::warning title=litterbox 上传失败::返回内容：$resp（产物仍可从 Artifacts 下载）"
+            "DOWNLOAD_URL=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Upload artifact backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: output-${{ env.REQUEST_ID }}-windows
+          path: |
+            ${{ env.ZIP }}
+            build.log
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Publish summary
+        if: always()
+        run: |
+          $status = '${{ job.status }}'
+          $type = if ($env:PROJECT_TYPE_RESOLVED) { $env:PROJECT_TYPE_RESOLVED } else { '未判定' }
+          $lines = @(
+            '### Windows 编译结果'
+            ''
+            '| 项目 | 值 |'
+            '| --- | --- |'
+            "| 请求 ID | ``$($env:REQUEST_ID)`` |"
+            "| 项目类型 | $type |"
+            "| 状态 | $status |"
+            "| 源码包 | $(if ($env:SRC_URL) { $env:SRC_URL } else { '（未提供）' }) |"
+            "| 产物包 | ``$(if ($env:ZIP_NAME) { $env:ZIP_NAME } else { '未生成' })`` $(if ($env:ZIP_SIZE) { "（$($env:ZIP_SIZE)）" } else { '' }) |"
+            "| 远程下载链接 | $(if ($env:DOWNLOAD_URL) { $env:DOWNLOAD_URL } else { '（未生成，请用 Artifacts）' }) |"
+            ''
+          )
+          if ($env:DOWNLOAD_URL) {
+            $lines += "**下载：** <$($env:DOWNLOAD_URL)>（litterbox，保留 $($env:KEEP_HOURS)）"
+            $lines += ''
+          }
+          $lines += "备用下载：本次运行页底部 ``output-$($env:REQUEST_ID)-windows`` Artifacts（保留 7 天）。"
+
+          if ($status -ne 'success') {
+            $lines += ''
+            $lines += '#### 构建日志（尾部 60 行）'
+            $lines += '```'
+            $log = Join-Path $env:GITHUB_WORKSPACE 'build.log'
+            if (Test-Path -LiteralPath $log) {
+              $lines += Get-Content -LiteralPath $log -Tail 60
+            }
+            else {
+              $lines += '（未找到构建日志，可能失败于下载/解压/类型判定阶段）'
+            }
+            $lines += '```'
+          }
+
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n") -Encoding utf8
