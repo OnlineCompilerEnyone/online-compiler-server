@@ -42,6 +42,15 @@ on:
         required: false
         type: string
         default: ''
+      output_target:
+        description: '产物去向：artifact=仅 Actions Artifacts（默认），litterbox=仅中转直链，both=两者都要'
+        required: false
+        type: choice
+        options:
+          - artifact
+          - litterbox
+          - both
+        default: artifact
       keep_hours:
         description: 'litterbox 产物保留时长（平台默认 1h，最长 72h）'
         required: false
@@ -75,6 +84,7 @@ jobs:
       PROJECT_TYPE_SELECTED: ${{ inputs.project_type }}
       BUILD_ARGS: ${{ inputs.build_args }}
       OUT_DIR: ${{ inputs.out_dir }}
+      OUTPUT_TARGET: ${{ inputs.output_target }}
       KEEP_HOURS: ${{ inputs.keep_hours }}
       CI: 'true'
 
@@ -328,9 +338,11 @@ jobs:
           "产物包: $zipName（$sizeMb MiB）"
 
       - name: Publish download link
+        if: env.OUTPUT_TARGET != 'artifact'
         run: |
           $ErrorActionPreference = 'Continue'
-          # catbox 系站点会按 User-Agent 拦截命令行工具，必须伪装成浏览器
+          # 实测：catbox/litterbox 会直接拒绝数据中心出口 IP（runner 是 AS8075 Azure），
+          # 伪装 UA 也只会得到 "Invalid uploader"；所以必须准备一个可用的兜底平台。
           $UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
           $url = $null
           $provider = $null
@@ -338,23 +350,16 @@ jobs:
           "上传 $env:ZIP_NAME（$($env:ZIP_SIZE)）"
 
           # 1) litterbox
-          $r = (& curl.exe -sS --retry 2 --retry-delay 3 --max-time 900 -A $UA `
+          $r = (& curl.exe -sS --retry 1 --retry-delay 2 --connect-timeout 15 --max-time 240 -A $UA `
               -H 'Origin: https://litterbox.catbox.moe' -H 'Referer: https://litterbox.catbox.moe/' `
               -F 'reqtype=fileupload' -F "time=$($env:KEEP_HOURS)" `
               -F "fileToUpload=@$($env:ZIP)" `
               'https://litterbox.catbox.moe/resources/internals/api.php' 2>$null | Out-String).Trim()
           if ($r -match '^https?://\S+$') { $url = $r; $provider = 'litterbox' } else { "  litterbox: $r" }
 
-          # 2) 0x0.st
+          # 2) tmpfiles.org（litterbox 不可用时兜底）
           if (-not $url) {
-            $r = (& curl.exe -sS --retry 2 --retry-delay 3 --max-time 900 -A $UA `
-                -F "file=@$($env:ZIP)" 'https://0x0.st' 2>$null | Out-String).Trim()
-            if ($r -match '^https?://\S+$') { $url = $r; $provider = '0x0.st' } else { "  0x0.st: $r" }
-          }
-
-          # 3) tmpfiles.org
-          if (-not $url) {
-            $r = (& curl.exe -sS --retry 1 --max-time 900 -A $UA `
+            $r = (& curl.exe -sS --retry 1 --connect-timeout 15 --max-time 240 -A $UA `
                 -F "file=@$($env:ZIP)" 'https://tmpfiles.org/api/v1/upload' 2>$null | Out-String).Trim()
             try {
               $j = $r | ConvertFrom-Json
@@ -380,6 +385,7 @@ jobs:
           }
 
       - name: Upload artifact backup
+        if: env.OUTPUT_TARGET != 'litterbox'
         uses: actions/upload-artifact@v4
         with:
           name: output-${{ env.REQUEST_ID }}-windows
@@ -405,14 +411,16 @@ jobs:
             "| 状态 | $status |"
             "| 源码包 | $(if ($env:SRC_URL) { $env:SRC_URL } else { '（未提供）' }) |"
             "| 产物包 | ``$(if ($env:ZIP_NAME) { $env:ZIP_NAME } else { '未生成' })`` $(if ($env:ZIP_SIZE) { "（$($env:ZIP_SIZE)）" } else { '' }) |"
-            "| 远程下载链接 | $(if ($env:DOWNLOAD_URL) { $env:DOWNLOAD_URL } else { '（未生成，请用 Artifacts）' }) |"
+            "| 下载链接 | $(if ($env:DOWNLOAD_URL) { $env:DOWNLOAD_URL } else { 'Artifacts（运行页底部）' }) |"
             ''
           )
           if ($env:DOWNLOAD_URL) {
             $lines += "**下载：** <$($env:DOWNLOAD_URL)>（$(if ($env:DOWNLOAD_PROVIDER) { $env:DOWNLOAD_PROVIDER } else { '文件中转' })，保留 $($env:KEEP_HOURS)）"
             $lines += ''
           }
-          $lines += "备用下载：本次运行页底部 ``output-$($env:REQUEST_ID)-windows`` Artifacts（保留 7 天）。"
+          if ($env:OUTPUT_TARGET -ne 'litterbox') {
+            $lines += "产物：本次运行页底部 ``output-$($env:REQUEST_ID)-windows`` Artifacts（保留 7 天）。"
+          }
 
           if ($status -ne 'success') {
             $lines += ''

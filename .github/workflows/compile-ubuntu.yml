@@ -42,6 +42,15 @@ on:
         required: false
         type: string
         default: ''
+      output_target:
+        description: '产物去向：artifact=仅 Actions Artifacts（默认），litterbox=仅中转直链，both=两者都要'
+        required: false
+        type: choice
+        options:
+          - artifact
+          - litterbox
+          - both
+        default: artifact
       keep_hours:
         description: 'litterbox 产物保留时长（平台默认 1h，最长 72h）'
         required: false
@@ -75,6 +84,7 @@ jobs:
       PROJECT_TYPE_SELECTED: ${{ inputs.project_type }}
       BUILD_ARGS: ${{ inputs.build_args }}
       OUT_DIR: ${{ inputs.out_dir }}
+      OUTPUT_TARGET: ${{ inputs.output_target }}
       KEEP_HOURS: ${{ inputs.keep_hours }}
       CI: 'true'
 
@@ -325,15 +335,17 @@ jobs:
           echo "产物包: $zip_name（$(du -h "$GITHUB_WORKSPACE/$zip_name" | cut -f1)）"
 
       - name: Publish download link
+        if: env.OUTPUT_TARGET != 'artifact'
         run: |
           set -uo pipefail
-          # catbox 系站点会按 User-Agent 拦截命令行工具，必须伪装成浏览器
+          # 实测：catbox/litterbox 会直接拒绝数据中心出口 IP（runner 是 AS8075 Azure），
+          # 伪装 UA 也只会得到 "Invalid uploader"；所以必须准备一个可用的兜底平台。
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
 
           # 每个上传函数：诊断信息走 stderr，成功时把直链打到 stdout
           try_litterbox() {
             local r
-            r="$(curl -sS --retry 2 --retry-delay 3 --max-time 900 -A "$UA" \
+            r="$(curl -sS --retry 1 --retry-delay 2 --connect-timeout 15 --max-time 240 -A "$UA" \
               -H 'Origin: https://litterbox.catbox.moe' \
               -H 'Referer: https://litterbox.catbox.moe/' \
               -F 'reqtype=fileupload' -F "time=$KEEP_HOURS" \
@@ -346,20 +358,9 @@ jobs:
             return 1
           }
 
-          try_0x0() {
-            local r
-            r="$(curl -sS --retry 2 --retry-delay 3 --max-time 900 -A "$UA" \
-              -F "file=@$ZIP" 'https://0x0.st' 2>/dev/null || true)"
-            if [[ "$r" =~ ^https?://[^[:space:]]+$ ]]; then
-              printf '%s' "$r"; return 0
-            fi
-            printf '  0x0.st: %s\n' "${r:-<空>}" >&2
-            return 1
-          }
-
           try_tmpfiles() {
             local r url
-            r="$(curl -sS --retry 1 --max-time 900 -A "$UA" \
+            r="$(curl -sS --retry 1 --connect-timeout 15 --max-time 240 -A "$UA" \
               -F "file=@$ZIP" 'https://tmpfiles.org/api/v1/upload' 2>/dev/null || true)"
             url="$(printf '%s' "$r" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["url"])' 2>/dev/null || true)"
             if [[ -n "$url" ]]; then
@@ -372,7 +373,7 @@ jobs:
 
           echo "上传 $ZIP_NAME（$(du -h "$ZIP" | cut -f1)）"
           url="" ; provider=""
-          for fn in try_litterbox try_0x0 try_tmpfiles; do
+          for fn in try_litterbox try_tmpfiles; do
             url="$($fn || true)"
             if [[ -n "$url" ]]; then provider="$fn"; break; fi
           done
@@ -390,6 +391,7 @@ jobs:
           fi
 
       - name: Upload artifact backup
+        if: env.OUTPUT_TARGET != 'litterbox'
         uses: actions/upload-artifact@v4
         with:
           name: output-${{ env.REQUEST_ID }}-ubuntu
@@ -415,13 +417,15 @@ jobs:
             echo "| 状态 | $status |"
             echo "| 源码包 | ${SRC_URL:-（未提供）} |"
             echo "| 产物包 | \`${ZIP_NAME:-未生成}\` ${ZIP_SIZE:+（$ZIP_SIZE）} |"
-            echo "| 远程下载链接 | ${DOWNLOAD_URL:-（未生成，请用 Artifacts）} |"
+            echo "| 下载链接 | ${DOWNLOAD_URL:-Artifacts（运行页底部）} |"
             echo
             if [[ -n "${DOWNLOAD_URL:-}" ]]; then
               echo "**下载：** <$DOWNLOAD_URL>（${DOWNLOAD_PROVIDER:-文件中转}，保留 $KEEP_HOURS）"
               echo
             fi
-            echo "备用下载：本次运行页底部 \`output-$REQUEST_ID-ubuntu\` Artifacts（保留 7 天）。"
+            if [[ "$OUTPUT_TARGET" != "litterbox" ]]; then
+              echo "产物：本次运行页底部 \`output-$REQUEST_ID-ubuntu\` Artifacts（保留 7 天）。"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "$status" != 'success' ]]; then
