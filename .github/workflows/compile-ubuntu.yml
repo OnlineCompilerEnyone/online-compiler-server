@@ -43,7 +43,7 @@ on:
         type: string
         default: ''
       keep_hours:
-        description: 'litterbox 产物保留时长'
+        description: 'litterbox 产物保留时长（平台默认 1h，最长 72h）'
         required: false
         type: choice
         options:
@@ -51,7 +51,7 @@ on:
           - 12h
           - 24h
           - 72h
-        default: 72h
+        default: 1h
 
 run-name: "Ubuntu 24.04 • ${{ inputs.project_type }} • ${{ inputs.request_id || github.run_id }}"
 
@@ -150,42 +150,36 @@ jobs:
         id: detect
         run: |
           set -euo pipefail
-          root="$ROOT"
           type="$PROJECT_TYPE_SELECTED"
 
+          # 依次尝试：工程根 → 往下三层（兼容 monorepo 布局）
+          find_root() {
+            local marker="$1" hit
+            if [[ -f "$ROOT/$marker" ]]; then printf '%s' "$ROOT"; return 0; fi
+            hit="$(find "$ROOT" -maxdepth 3 -name "$marker" -type f -print -quit 2>/dev/null || true)"
+            [[ -n "$hit" ]] && printf '%s' "$(dirname "$hit")"
+          }
+
           if [[ "$type" == "auto" ]]; then
-            if [[ -f "$root/CMakeLists.txt" ]]; then
+            if [[ -n "$(find_root CMakeLists.txt)" ]]; then
               type=cmake
-            elif [[ -f "$root/Cargo.toml" ]]; then
+            elif [[ -n "$(find_root Cargo.toml)" ]]; then
               type=rust
-            else
-              # 再往下找一层，兼容 monorepo 布局
-              local_cmake="$(find "$root" -maxdepth 3 -name CMakeLists.txt -type f | head -n1 || true)"
-              local_cargo="$(find "$root" -maxdepth 3 -name Cargo.toml -type f | head -n1 || true)"
-              if [[ -n "$local_cmake" ]]; then
-                type=cmake
-                root="$(dirname "$local_cmake")"
-              elif [[ -n "$local_cargo" ]]; then
-                type=rust
-                root="$(dirname "$local_cargo")"
-              fi
             fi
           fi
 
           case "$type" in
-            cmake)
-              [[ -f "$root/CMakeLists.txt" ]] || { echo "指定为 cmake，但工程根目录没有 CMakeLists.txt" >&2; exit 1; }
-              ;;
-            rust)
-              [[ -f "$root/Cargo.toml" ]] || { echo "指定为 rust，但工程根目录没有 Cargo.toml" >&2; exit 1; }
-              ;;
-            *)
-              echo "无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）" >&2
-              echo "当前支持：cmake、rust。可手动指定 project_type。" >&2
-              ls -la "$root" >&2
-              exit 1
-              ;;
+            cmake) root="$(find_root CMakeLists.txt)" ;;
+            rust)  root="$(find_root Cargo.toml)" ;;
+            *)     root="" ;;
           esac
+
+          if [[ -z "$root" ]]; then
+            echo "无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）" >&2
+            echo "当前支持：cmake、rust。可手动指定 project_type。" >&2
+            ls -la "$ROOT" >&2
+            exit 1
+          fi
 
           echo "项目类型: $type"
           echo "工程根目录: $root"
@@ -232,6 +226,8 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           command -v cargo >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v cargo >/dev/null || { echo "cargo 不可用" >&2; exit 1; }
 
           root="$ROOT"
           log="$GITHUB_WORKSPACE/build.log"
@@ -328,25 +324,69 @@ jobs:
           echo "ZIP_SIZE=$(du -h "$GITHUB_WORKSPACE/$zip_name" | cut -f1)" >> "$GITHUB_ENV"
           echo "产物包: $zip_name（$(du -h "$GITHUB_WORKSPACE/$zip_name" | cut -f1)）"
 
-      - name: Upload to litterbox
+      - name: Publish download link
         run: |
-          set -euo pipefail
-          endpoint="https://litterbox.catbox.moe/resources/internals/api.php"
+          set -uo pipefail
+          # catbox 系站点会按 User-Agent 拦截命令行工具，必须伪装成浏览器
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
 
-          echo "上传 $ZIP_NAME 到 litterbox（保留 $KEEP_HOURS）"
-          resp="$(curl -sS --retry 2 --retry-delay 3 --max-time 900 \
-            -F "reqtype=fileupload" \
-            -F "time=$KEEP_HOURS" \
-            -F "fileToUpload=@$ZIP" \
-            "$endpoint" || true)"
-          printf 'litterbox 返回: %s\n' "${resp:-<空>}"
+          # 每个上传函数：诊断信息走 stderr，成功时把直链打到 stdout
+          try_litterbox() {
+            local r
+            r="$(curl -sS --retry 2 --retry-delay 3 --max-time 900 -A "$UA" \
+              -H 'Origin: https://litterbox.catbox.moe' \
+              -H 'Referer: https://litterbox.catbox.moe/' \
+              -F 'reqtype=fileupload' -F "time=$KEEP_HOURS" \
+              -F "fileToUpload=@$ZIP" \
+              'https://litterbox.catbox.moe/resources/internals/api.php' 2>/dev/null || true)"
+            if [[ "$r" =~ ^https?://[^[:space:]]+$ ]]; then
+              printf '%s' "$r"; return 0
+            fi
+            printf '  litterbox: %s\n' "${r:-<空>}" >&2
+            return 1
+          }
 
-          if [[ "$resp" =~ ^https?://[^[:space:]]+$ ]]; then
-            echo "DOWNLOAD_URL=$resp" >> "$GITHUB_ENV"
-            printf '%s\n' "$resp" > "$GITHUB_WORKSPACE/output-url.txt"
+          try_0x0() {
+            local r
+            r="$(curl -sS --retry 2 --retry-delay 3 --max-time 900 -A "$UA" \
+              -F "file=@$ZIP" 'https://0x0.st' 2>/dev/null || true)"
+            if [[ "$r" =~ ^https?://[^[:space:]]+$ ]]; then
+              printf '%s' "$r"; return 0
+            fi
+            printf '  0x0.st: %s\n' "${r:-<空>}" >&2
+            return 1
+          }
+
+          try_tmpfiles() {
+            local r url
+            r="$(curl -sS --retry 1 --max-time 900 -A "$UA" \
+              -F "file=@$ZIP" 'https://tmpfiles.org/api/v1/upload' 2>/dev/null || true)"
+            url="$(printf '%s' "$r" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["url"])' 2>/dev/null || true)"
+            if [[ -n "$url" ]]; then
+              printf '%s' "$url" | sed 's#tmpfiles\.org/#tmpfiles.org/dl/#'
+              return 0
+            fi
+            printf '  tmpfiles.org: %s\n' "${r:0:160}" >&2
+            return 1
+          }
+
+          echo "上传 $ZIP_NAME（$(du -h "$ZIP" | cut -f1)）"
+          url="" ; provider=""
+          for fn in try_litterbox try_0x0 try_tmpfiles; do
+            url="$($fn || true)"
+            if [[ -n "$url" ]]; then provider="$fn"; break; fi
+          done
+
+          if [[ -n "$url" ]]; then
+            provider="${provider#try_}"
+            echo "上传成功（$provider）: $url"
+            echo "DOWNLOAD_URL=$url" >> "$GITHUB_ENV"
+            echo "DOWNLOAD_PROVIDER=$provider" >> "$GITHUB_ENV"
+            printf '%s\n' "$url" > "$GITHUB_WORKSPACE/output-url.txt"
           else
-            echo "::warning title=litterbox 上传失败::返回内容：${resp:-<空>}（产物仍可从 Artifacts 下载）"
+            echo "::warning title=所有中转平台均上传失败::产物仍可从 Artifacts 下载"
             echo "DOWNLOAD_URL=" >> "$GITHUB_ENV"
+            echo "DOWNLOAD_PROVIDER=" >> "$GITHUB_ENV"
           fi
 
       - name: Upload artifact backup
@@ -355,6 +395,7 @@ jobs:
           name: output-${{ env.REQUEST_ID }}-ubuntu
           path: |
             ${{ env.ZIP }}
+            output-url.txt
             build.log
           retention-days: 7
           if-no-files-found: error
@@ -377,7 +418,7 @@ jobs:
             echo "| 远程下载链接 | ${DOWNLOAD_URL:-（未生成，请用 Artifacts）} |"
             echo
             if [[ -n "${DOWNLOAD_URL:-}" ]]; then
-              echo "**下载：** <$DOWNLOAD_URL>（litterbox，保留 $KEEP_HOURS）"
+              echo "**下载：** <$DOWNLOAD_URL>（${DOWNLOAD_PROVIDER:-文件中转}，保留 $KEEP_HOURS）"
               echo
             fi
             echo "备用下载：本次运行页底部 \`output-$REQUEST_ID-ubuntu\` Artifacts（保留 7 天）。"

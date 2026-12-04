@@ -43,7 +43,7 @@ on:
         type: string
         default: ''
       keep_hours:
-        description: 'litterbox 产物保留时长'
+        description: 'litterbox 产物保留时长（平台默认 1h，最长 72h）'
         required: false
         type: choice
         options:
@@ -51,7 +51,7 @@ on:
           - 12h
           - 24h
           - 72h
-        default: 72h
+        default: 1h
 
 run-name: "Windows • ${{ inputs.project_type }} • ${{ inputs.request_id || github.run_id }}"
 
@@ -154,36 +154,32 @@ jobs:
         id: detect
         run: |
           $ErrorActionPreference = 'Stop'
-          $root = $env:ROOT
           $type = $env:PROJECT_TYPE_SELECTED
 
-          if ($type -eq 'auto') {
-            if (Test-Path -LiteralPath (Join-Path $root 'CMakeLists.txt')) {
-              $type = 'cmake'
-            }
-            elseif (Test-Path -LiteralPath (Join-Path $root 'Cargo.toml')) {
-              $type = 'rust'
-            }
-            else {
-              # 再往下找三层，兼容 monorepo 布局
-              $c = Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -Filter 'CMakeLists.txt' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-              $r = Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -Filter 'Cargo.toml' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($c) { $type = 'cmake'; $root = $c.DirectoryName }
-              elseif ($r) { $type = 'rust'; $root = $r.DirectoryName }
-            }
+          # 依次尝试：工程根 → 往下三层（兼容 monorepo 布局）
+          function Find-Root([string]$marker) {
+            if (Test-Path -LiteralPath (Join-Path $env:ROOT $marker)) { return $env:ROOT }
+            $hit = Get-ChildItem -LiteralPath $env:ROOT -Recurse -Depth 3 -Filter $marker -File -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($hit) { return $hit.DirectoryName }
+            return $null
           }
 
-          switch ($type) {
-            'cmake' {
-              if (-not (Test-Path -LiteralPath (Join-Path $root 'CMakeLists.txt'))) { throw '指定为 cmake，但工程根目录没有 CMakeLists.txt' }
-            }
-            'rust' {
-              if (-not (Test-Path -LiteralPath (Join-Path $root 'Cargo.toml'))) { throw '指定为 rust，但工程根目录没有 Cargo.toml' }
-            }
-            default {
-              Get-ChildItem -LiteralPath $root -Force | ForEach-Object { "  $($_.Name)" }
-              throw '无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）。当前支持：cmake、rust。'
-            }
+          if ($type -eq 'auto') {
+            if (Find-Root 'CMakeLists.txt') { $type = 'cmake' }
+            elseif (Find-Root 'Cargo.toml') { $type = 'rust' }
+            else { $type = '' }
+          }
+
+          $root = switch ($type) {
+            'cmake' { Find-Root 'CMakeLists.txt' }
+            'rust'  { Find-Root 'Cargo.toml' }
+            default { $null }
+          }
+
+          if (-not $root) {
+            Get-ChildItem -LiteralPath $env:ROOT -Force | ForEach-Object { "  $($_.Name)" }
+            throw '无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）。当前支持：cmake、rust。'
           }
 
           "项目类型: $type"
@@ -331,27 +327,56 @@ jobs:
           "ZIP_SIZE=$sizeMb MiB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "产物包: $zipName（$sizeMb MiB）"
 
-      - name: Upload to litterbox
+      - name: Publish download link
         run: |
-          $ErrorActionPreference = 'Stop'
-          $endpoint = 'https://litterbox.catbox.moe/resources/internals/api.php'
+          $ErrorActionPreference = 'Continue'
+          # catbox 系站点会按 User-Agent 拦截命令行工具，必须伪装成浏览器
+          $UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+          $url = $null
+          $provider = $null
 
-          "上传 $env:ZIP_NAME 到 litterbox（保留 $env:KEEP_HOURS）"
-          $resp = & curl.exe -sS --retry 2 --retry-delay 3 --max-time 900 `
-            -F 'reqtype=fileupload' `
-            -F "time=$($env:KEEP_HOURS)" `
-            -F "fileToUpload=@$($env:ZIP)" `
-            $endpoint
-          $resp = ($resp | Out-String).Trim()
-          "litterbox 返回: $resp"
+          "上传 $env:ZIP_NAME（$($env:ZIP_SIZE)）"
 
-          if ($resp -match '^https?://\S+$') {
-            "DOWNLOAD_URL=$resp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Set-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'output-url.txt') -Value $resp -Encoding utf8
+          # 1) litterbox
+          $r = (& curl.exe -sS --retry 2 --retry-delay 3 --max-time 900 -A $UA `
+              -H 'Origin: https://litterbox.catbox.moe' -H 'Referer: https://litterbox.catbox.moe/' `
+              -F 'reqtype=fileupload' -F "time=$($env:KEEP_HOURS)" `
+              -F "fileToUpload=@$($env:ZIP)" `
+              'https://litterbox.catbox.moe/resources/internals/api.php' 2>$null | Out-String).Trim()
+          if ($r -match '^https?://\S+$') { $url = $r; $provider = 'litterbox' } else { "  litterbox: $r" }
+
+          # 2) 0x0.st
+          if (-not $url) {
+            $r = (& curl.exe -sS --retry 2 --retry-delay 3 --max-time 900 -A $UA `
+                -F "file=@$($env:ZIP)" 'https://0x0.st' 2>$null | Out-String).Trim()
+            if ($r -match '^https?://\S+$') { $url = $r; $provider = '0x0.st' } else { "  0x0.st: $r" }
+          }
+
+          # 3) tmpfiles.org
+          if (-not $url) {
+            $r = (& curl.exe -sS --retry 1 --max-time 900 -A $UA `
+                -F "file=@$($env:ZIP)" 'https://tmpfiles.org/api/v1/upload' 2>$null | Out-String).Trim()
+            try {
+              $j = $r | ConvertFrom-Json
+              if ($j.data.url) {
+                $url = ($j.data.url -replace 'tmpfiles\.org/', 'tmpfiles.org/dl/')
+                $provider = 'tmpfiles.org'
+              }
+            }
+            catch { }
+            if (-not $url) { "  tmpfiles.org: $($r.Substring(0, [Math]::Min(160, $r.Length)))" }
+          }
+
+          if ($url) {
+            "上传成功（$provider）: $url"
+            "DOWNLOAD_URL=$url" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "DOWNLOAD_PROVIDER=$provider" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Set-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'output-url.txt') -Value $url -Encoding utf8
           }
           else {
-            "::warning title=litterbox 上传失败::返回内容：$resp（产物仍可从 Artifacts 下载）"
+            "::warning title=所有中转平台均上传失败::产物仍可从 Artifacts 下载"
             "DOWNLOAD_URL=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "DOWNLOAD_PROVIDER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
       - name: Upload artifact backup
@@ -360,6 +385,7 @@ jobs:
           name: output-${{ env.REQUEST_ID }}-windows
           path: |
             ${{ env.ZIP }}
+            output-url.txt
             build.log
           retention-days: 7
           if-no-files-found: error
@@ -383,7 +409,7 @@ jobs:
             ''
           )
           if ($env:DOWNLOAD_URL) {
-            $lines += "**下载：** <$($env:DOWNLOAD_URL)>（litterbox，保留 $($env:KEEP_HOURS)）"
+            $lines += "**下载：** <$($env:DOWNLOAD_URL)>（$(if ($env:DOWNLOAD_PROVIDER) { $env:DOWNLOAD_PROVIDER } else { '文件中转' })，保留 $($env:KEEP_HOURS)）"
             $lines += ''
           }
           $lines += "备用下载：本次运行页底部 ``output-$($env:REQUEST_ID)-windows`` Artifacts（保留 7 天）。"
