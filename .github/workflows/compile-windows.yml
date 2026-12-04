@@ -1,16 +1,16 @@
 name: Compile (Windows)
 
-# 源码包（通常是 litterbox 直链）→ 解压 → 按项目类型用固定工具链编译 → 打包产物并上传
-# 到 litterbox，返回一个可远程下载的直链。
+# 源码包（任意可直链下载的 zip / tar.gz）→ 解压 → 按项目类型用固定工具链编译 → 产物上传为
+# Actions Artifact，可在运行页或通过 API 取回。
 #
 # 设计约束：工作流**不会执行源码包里的任何脚本**，只调用 cmake / cargo 这两条固定命令，
-# 参数来自输入框。项目类型只支持 cmake 与 rust，未知类型直接拒绝。
+# 参数来自输入框。项目类型只支持 cmake 与 rust，判定不出就直接失败。
 
 on:
   workflow_dispatch:
     inputs:
       src_url:
-        description: '源码包直链（ZIP / tar.gz / tar.xz，推荐 litterbox 直链）'
+        description: '源码包直链（ZIP / tar.gz / tar.xz）'
         required: true
         type: string
       project_type:
@@ -33,34 +33,15 @@ on:
         type: string
         default: ''
       build_args:
-        description: '额外构建参数：cmake 追加到配置阶段（如 -DCMAKE_TOOLCHAIN_FILE=...），rust 追加到 cargo build（如 --features foo）'
+        description: '额外构建参数：cmake 追加到配置阶段（如 -A x64），rust 追加到 cargo build（如 --features foo）'
         required: false
         type: string
         default: ''
       out_dir:
-        description: '产物目录（相对工程根），留空按类型默认：cmake=build，rust=target\\release'
+        description: '产物目录（相对工程根），留空按类型默认：cmake=build，rust=target\release'
         required: false
         type: string
         default: ''
-      output_target:
-        description: '产物去向：artifact=仅 Actions Artifacts（默认），litterbox=仅中转直链，both=两者都要'
-        required: false
-        type: choice
-        options:
-          - artifact
-          - litterbox
-          - both
-        default: artifact
-      keep_hours:
-        description: 'litterbox 产物保留时长（平台默认 1h，最长 72h）'
-        required: false
-        type: choice
-        options:
-          - 1h
-          - 12h
-          - 24h
-          - 72h
-        default: 1h
 
 run-name: "Windows • ${{ inputs.project_type }} • ${{ inputs.request_id || github.run_id }}"
 
@@ -84,8 +65,6 @@ jobs:
       PROJECT_TYPE_SELECTED: ${{ inputs.project_type }}
       BUILD_ARGS: ${{ inputs.build_args }}
       OUT_DIR: ${{ inputs.out_dir }}
-      OUTPUT_TARGET: ${{ inputs.output_target }}
-      KEEP_HOURS: ${{ inputs.keep_hours }}
       CI: 'true'
 
     steps:
@@ -113,7 +92,7 @@ jobs:
           $pkg = Join-Path $work $name
 
           "下载 $env:SRC_URL"
-          & curl.exe -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 -o $pkg $env:SRC_URL
+          & curl.exe -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 600 -o $pkg $env:SRC_URL
           if ($LASTEXITCODE -ne 0) { throw "下载失败（curl exit $LASTEXITCODE）" }
 
           $bytes = (Get-Item -LiteralPath $pkg).Length
@@ -189,7 +168,7 @@ jobs:
 
           if (-not $root) {
             Get-ChildItem -LiteralPath $env:ROOT -Force | ForEach-Object { "  $($_.Name)" }
-            throw '无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）。当前支持：cmake、rust。'
+            throw '无法判定项目类型（没有找到 CMakeLists.txt 或 Cargo.toml）。当前仅支持 cmake、rust 两类项目。'
           }
 
           "项目类型: $type"
@@ -272,19 +251,19 @@ jobs:
             $src = Join-Path $root $env:OUT_DIR
             if (-not (Test-Path -LiteralPath $src -PathType Container)) { throw "指定的产物目录不存在: $($env:OUT_DIR)" }
             Copy-Item -Path (Join-Path $src '*') -Destination $stage -Recurse -Force
-            "打包指定目录: $($env:OUT_DIR)"
+            "收集指定目录: $($env:OUT_DIR)"
           }
           elseif ($type -eq 'rust') {
-            $candidates = @(Get-ChildItem -LiteralPath (Join-Path $root 'target') -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+            $rel = @(Get-ChildItem -LiteralPath (Join-Path $root 'target') -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue |
               Where-Object { $_.Name -eq 'release' })
-            if ($candidates.Count -eq 0) { throw '未找到 target\release，构建可能没有产出' }
-            $relDir = $candidates[0].FullName
-            "打包目录: $($relDir.Substring($root.Length).TrimStart('\'))"
+            if ($rel.Count -eq 0) { throw '未找到 target\release，构建可能没有产出' }
+            $relDir = $rel[0].FullName
             $bin = Join-Path $stage 'bin'
             New-Item -ItemType Directory -Force -Path $bin | Out-Null
             Get-ChildItem -LiteralPath $relDir -File -ErrorAction SilentlyContinue |
               Where-Object { $_.Extension -ne '.d' } |
               ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $bin -Force }
+            "收集: $($relDir.Substring($root.Length).TrimStart('\'))"
           }
           else {
             $buildDir = Join-Path $root 'build'
@@ -295,8 +274,8 @@ jobs:
             $files = @(Get-ChildItem -LiteralPath $buildDir -Recurse -File -ErrorAction SilentlyContinue |
               Where-Object { $exts -contains $_.Extension.ToLower() -and $_.FullName -notmatch '\\CMakeFiles\\' })
             foreach ($f in $files) {
-              $rel = $f.FullName.Substring($buildDir.Length).TrimStart('\')
-              $target = Join-Path $bin (Split-Path $rel -Parent)
+              $relPath = $f.FullName.Substring($buildDir.Length).TrimStart('\')
+              $target = Join-Path $bin (Split-Path $relPath -Parent)
               New-Item -ItemType Directory -Force -Path $target | Out-Null
               Copy-Item -LiteralPath $f.FullName -Destination $target -Force
             }
@@ -323,76 +302,21 @@ jobs:
             "built_at=$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
           ) | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt') -Encoding utf8
 
-          if (-not (Get-ChildItem -LiteralPath $stage -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-            throw '产物目录为空，没有可打包的内容'
-          }
+          $all = @(Get-ChildItem -LiteralPath $stage -Recurse -File -ErrorAction SilentlyContinue)
+          if ($all.Count -eq 0) { throw '产物目录为空，没有可上传的内容' }
 
-          $zipName = "$($env:REQUEST_ID)-windows-$type.zip"
-          $zipPath = Join-Path $env:GITHUB_WORKSPACE $zipName
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $sizeMb = [math]::Round((($all | Measure-Object -Property Length -Sum).Sum) / 1MB, 2)
+          "STAGE=$stage" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "STAGE_SIZE=$sizeMb MiB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "STAGE_FILES=$($all.Count)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "产物: $($all.Count) 个文件，共 $sizeMb MiB"
+          $all | Select-Object -First 20 | ForEach-Object { "  {0,10}  {1}" -f $_.Length, $_.Name }
 
-          $sizeMb = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
-          "ZIP=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "ZIP_SIZE=$sizeMb MiB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "产物包: $zipName（$sizeMb MiB）"
-
-      - name: Publish download link
-        if: env.OUTPUT_TARGET != 'artifact'
-        run: |
-          $ErrorActionPreference = 'Continue'
-          # 实测：catbox/litterbox 会直接拒绝数据中心出口 IP（runner 是 AS8075 Azure），
-          # 伪装 UA 也只会得到 "Invalid uploader"；所以必须准备一个可用的兜底平台。
-          $UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-          $url = $null
-          $provider = $null
-
-          "上传 $env:ZIP_NAME（$($env:ZIP_SIZE)）"
-
-          # 1) litterbox
-          $r = (& curl.exe -sS --retry 1 --retry-delay 2 --connect-timeout 15 --max-time 240 -A $UA `
-              -H 'Origin: https://litterbox.catbox.moe' -H 'Referer: https://litterbox.catbox.moe/' `
-              -F 'reqtype=fileupload' -F "time=$($env:KEEP_HOURS)" `
-              -F "fileToUpload=@$($env:ZIP)" `
-              'https://litterbox.catbox.moe/resources/internals/api.php' 2>$null | Out-String).Trim()
-          if ($r -match '^https?://\S+$') { $url = $r; $provider = 'litterbox' } else { "  litterbox: $r" }
-
-          # 2) tmpfiles.org（litterbox 不可用时兜底）
-          if (-not $url) {
-            $r = (& curl.exe -sS --retry 1 --connect-timeout 15 --max-time 240 -A $UA `
-                -F "file=@$($env:ZIP)" 'https://tmpfiles.org/api/v1/upload' 2>$null | Out-String).Trim()
-            try {
-              $j = $r | ConvertFrom-Json
-              if ($j.data.url) {
-                $url = ($j.data.url -replace 'tmpfiles\.org/', 'tmpfiles.org/dl/')
-                $provider = 'tmpfiles.org'
-              }
-            }
-            catch { }
-            if (-not $url) { "  tmpfiles.org: $($r.Substring(0, [Math]::Min(160, $r.Length)))" }
-          }
-
-          if ($url) {
-            "上传成功（$provider）: $url"
-            "DOWNLOAD_URL=$url" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "DOWNLOAD_PROVIDER=$provider" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Set-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'output-url.txt') -Value $url -Encoding utf8
-          }
-          else {
-            "::warning title=所有中转平台均上传失败::产物仍可从 Artifacts 下载"
-            "DOWNLOAD_URL=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "DOWNLOAD_PROVIDER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          }
-
-      - name: Upload artifact backup
-        if: env.OUTPUT_TARGET != 'litterbox'
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: output-${{ env.REQUEST_ID }}-windows
-          path: |
-            ${{ env.ZIP }}
-            output-url.txt
-            build.log
+          name: output-${{ env.REQUEST_ID }}-windows-${{ steps.detect.outputs.type }}
+          path: ${{ env.STAGE }}
           retention-days: 7
           if-no-files-found: error
 
@@ -400,7 +324,9 @@ jobs:
         if: always()
         run: |
           $status = '${{ job.status }}'
-          $type = if ($env:PROJECT_TYPE_RESOLVED) { $env:PROJECT_TYPE_RESOLVED } else { '未判定' }
+          $type = if ($env:PROJECT_TYPE_RESOLVED) { $env:PROJECT_TYPE_RESOLVED } else { 'unknown' }
+          $files = if ($env:STAGE_FILES) { $env:STAGE_FILES } else { '0' }
+          $size = if ($env:STAGE_SIZE) { $env:STAGE_SIZE } else { '—' }
           $lines = @(
             '### Windows 编译结果'
             ''
@@ -410,17 +336,14 @@ jobs:
             "| 项目类型 | $type |"
             "| 状态 | $status |"
             "| 源码包 | $(if ($env:SRC_URL) { $env:SRC_URL } else { '（未提供）' }) |"
-            "| 产物包 | ``$(if ($env:ZIP_NAME) { $env:ZIP_NAME } else { '未生成' })`` $(if ($env:ZIP_SIZE) { "（$($env:ZIP_SIZE)）" } else { '' }) |"
-            "| 下载链接 | $(if ($env:DOWNLOAD_URL) { $env:DOWNLOAD_URL } else { 'Artifacts（运行页底部）' }) |"
+            "| 产物 | $files 个文件，$size |"
+            "| Artifact | ``output-$($env:REQUEST_ID)-windows-$type``（保留 7 天） |"
             ''
+            '取回产物：运行页底部下载该 Artifact，或'
+            '```'
+            "gh run download $($env:GITHUB_RUN_ID) -R $($env:GITHUB_REPOSITORY) -n output-$($env:REQUEST_ID)-windows-$type -D out"
+            '```'
           )
-          if ($env:DOWNLOAD_URL) {
-            $lines += "**下载：** <$($env:DOWNLOAD_URL)>（$(if ($env:DOWNLOAD_PROVIDER) { $env:DOWNLOAD_PROVIDER } else { '文件中转' })，保留 $($env:KEEP_HOURS)）"
-            $lines += ''
-          }
-          if ($env:OUTPUT_TARGET -ne 'litterbox') {
-            $lines += "产物：本次运行页底部 ``output-$($env:REQUEST_ID)-windows`` Artifacts（保留 7 天）。"
-          }
 
           if ($status -ne 'success') {
             $lines += ''

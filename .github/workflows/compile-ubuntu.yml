@@ -1,16 +1,16 @@
 name: Compile (Ubuntu 24.04)
 
-# 源码包（通常是 litterbox 直链）→ 解压 → 按项目类型用固定工具链编译 → 打包产物并上传
-# 到 litterbox，返回一个可远程下载的直链。
+# 源码包（任意可直链下载的 zip / tar.gz）→ 解压 → 按项目类型用固定工具链编译 → 产物上传为
+# Actions Artifact，可在运行页或通过 API 取回。
 #
 # 设计约束：工作流**不会执行源码包里的任何脚本**，只调用 cmake / cargo 这两条固定命令，
-# 参数来自输入框。项目类型只支持 cmake 与 rust，未知类型直接拒绝。
+# 参数来自输入框。项目类型只支持 cmake 与 rust，判定不出就直接失败。
 
 on:
   workflow_dispatch:
     inputs:
       src_url:
-        description: '源码包直链（ZIP / tar.gz / tar.xz，推荐 litterbox 直链）'
+        description: '源码包直链（ZIP / tar.gz / tar.xz）'
         required: true
         type: string
       project_type:
@@ -42,25 +42,6 @@ on:
         required: false
         type: string
         default: ''
-      output_target:
-        description: '产物去向：artifact=仅 Actions Artifacts（默认），litterbox=仅中转直链，both=两者都要'
-        required: false
-        type: choice
-        options:
-          - artifact
-          - litterbox
-          - both
-        default: artifact
-      keep_hours:
-        description: 'litterbox 产物保留时长（平台默认 1h，最长 72h）'
-        required: false
-        type: choice
-        options:
-          - 1h
-          - 12h
-          - 24h
-          - 72h
-        default: 1h
 
 run-name: "Ubuntu 24.04 • ${{ inputs.project_type }} • ${{ inputs.request_id || github.run_id }}"
 
@@ -84,8 +65,6 @@ jobs:
       PROJECT_TYPE_SELECTED: ${{ inputs.project_type }}
       BUILD_ARGS: ${{ inputs.build_args }}
       OUT_DIR: ${{ inputs.out_dir }}
-      OUTPUT_TARGET: ${{ inputs.output_target }}
-      KEEP_HOURS: ${{ inputs.keep_hours }}
       CI: 'true'
 
     steps:
@@ -114,7 +93,7 @@ jobs:
           fi
 
           echo "下载 $SRC_URL"
-          curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
+          curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 600 \
             -o "$work/$name" "$SRC_URL"
 
           bytes="$(stat -c%s "$work/$name")"
@@ -185,8 +164,8 @@ jobs:
           esac
 
           if [[ -z "$root" ]]; then
-            echo "无法判定项目类型（根目录既无 CMakeLists.txt 也无 Cargo.toml）" >&2
-            echo "当前支持：cmake、rust。可手动指定 project_type。" >&2
+            echo "无法判定项目类型（没有找到 CMakeLists.txt 或 Cargo.toml）" >&2
+            echo "当前仅支持 cmake、rust 两类项目。" >&2
             ls -la "$ROOT" >&2
             exit 1
           fi
@@ -201,7 +180,6 @@ jobs:
         if: steps.detect.outputs.type == 'cmake'
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/bin:$PATH"
           command -v cmake >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq cmake; }
           command -v c++ >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq build-essential; }
 
@@ -212,6 +190,7 @@ jobs:
           echo "cmake: $(cmake --version | head -n1)"
           echo "compiler: $(c++ --version | head -n1)"
 
+          # BUILD_ARGS 故意不加引号，按空格拆成多个参数
           set +e
           {
             echo "::group::cmake configure"
@@ -268,32 +247,26 @@ jobs:
           type="$PROJECT_TYPE_RESOLVED"
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage"
-          count=0
 
           if [[ -n "$OUT_DIR" ]]; then
             [[ -d "$root/$OUT_DIR" ]] || { echo "指定的产物目录不存在: $OUT_DIR" >&2; exit 1; }
             cp -a "$root/$OUT_DIR/." "$stage/"
-            echo "打包指定目录: $OUT_DIR"
+            echo "收集指定目录: $OUT_DIR"
           elif [[ "$type" == "rust" ]]; then
             rel_dir="$(find "$root/target" -maxdepth 2 -type d -name release 2>/dev/null | head -n1 || true)"
             [[ -n "$rel_dir" ]] || { echo "未找到 target/release，构建可能没有产出" >&2; exit 1; }
-            echo "打包目录: ${rel_dir#"$root"/}"
             mkdir -p "$stage/bin"
-            # 只取 release 顶层文件（可执行文件、so/dylib、pdb），跳过 deps/build/incremental
-            find "$rel_dir" -maxdepth 1 -type f ! -name '*.d' -print0 |
-              while IFS= read -r -d '' f; do
-                cp -a "$f" "$stage/bin/"
-              done
+            # 只取 release 顶层文件（可执行文件、so/dylib），跳过 deps/build/incremental
+            find "$rel_dir" -maxdepth 1 -type f ! -name '*.d' -exec cp -a {} "$stage/bin/" \;
+            echo "收集: ${rel_dir#"$root"/}"
           else
             build_dir="$root/build"
             [[ -d "$build_dir" ]] || { echo "未找到 build 目录" >&2; exit 1; }
             mkdir -p "$stage/bin"
-            # 只收集可执行文件与库，剔除 CMakeFiles、对象文件和缓存
             while IFS= read -r -d '' f; do
               rel="${f#"$build_dir"/}"
               mkdir -p "$stage/bin/$(dirname "$rel")"
               cp -a "$f" "$stage/bin/$rel"
-              count=$((count + 1))
             done < <(
               find "$build_dir" -type f \
                 \( -name '*.so' -o -name '*.so.*' -o -name '*.a' -o -name '*.dylib' \
@@ -303,7 +276,6 @@ jobs:
               find "$build_dir" -type f -perm -u+x ! -name '*.*' \
                 -not -path '*/CMakeFiles/*' -print0 2>/dev/null
             )
-            echo "收集到 $count 个库文件 + 若干可执行文件"
             if [[ -z "$(ls -A "$stage/bin" 2>/dev/null)" ]]; then
               echo "::warning title=未匹配到产物::回退为打包整个 build 目录（排除 CMakeFiles）"
               rmdir "$stage/bin" 2>/dev/null || true
@@ -322,83 +294,22 @@ jobs:
           } > "$stage/BUILD-INFO.txt"
 
           if [[ -z "$(ls -A "$stage" 2>/dev/null)" ]]; then
-            echo "产物目录为空，没有可打包的内容" >&2
+            echo "产物目录为空，没有可上传的内容" >&2
             exit 1
           fi
 
-          zip_name="${REQUEST_ID}-ubuntu-${type}.zip"
-          ( cd "$stage" && zip -qr "$GITHUB_WORKSPACE/$zip_name" . )
+          files="$(find "$stage" -type f | wc -l)"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          echo "STAGE_SIZE=$(du -sh "$stage" | cut -f1)" >> "$GITHUB_ENV"
+          echo "STAGE_FILES=$files" >> "$GITHUB_ENV"
+          echo "产物: $files 个文件，共 $(du -sh "$stage" | cut -f1)"
+          find "$stage" -type f -printf '%8s  %p\n' | sed "s#$stage/##" | head -n 20
 
-          echo "ZIP=$GITHUB_WORKSPACE/$zip_name" >> "$GITHUB_ENV"
-          echo "ZIP_NAME=$zip_name" >> "$GITHUB_ENV"
-          echo "ZIP_SIZE=$(du -h "$GITHUB_WORKSPACE/$zip_name" | cut -f1)" >> "$GITHUB_ENV"
-          echo "产物包: $zip_name（$(du -h "$GITHUB_WORKSPACE/$zip_name" | cut -f1)）"
-
-      - name: Publish download link
-        if: env.OUTPUT_TARGET != 'artifact'
-        run: |
-          set -uo pipefail
-          # 实测：catbox/litterbox 会直接拒绝数据中心出口 IP（runner 是 AS8075 Azure），
-          # 伪装 UA 也只会得到 "Invalid uploader"；所以必须准备一个可用的兜底平台。
-          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-
-          # 每个上传函数：诊断信息走 stderr，成功时把直链打到 stdout
-          try_litterbox() {
-            local r
-            r="$(curl -sS --retry 1 --retry-delay 2 --connect-timeout 15 --max-time 240 -A "$UA" \
-              -H 'Origin: https://litterbox.catbox.moe' \
-              -H 'Referer: https://litterbox.catbox.moe/' \
-              -F 'reqtype=fileupload' -F "time=$KEEP_HOURS" \
-              -F "fileToUpload=@$ZIP" \
-              'https://litterbox.catbox.moe/resources/internals/api.php' 2>/dev/null || true)"
-            if [[ "$r" =~ ^https?://[^[:space:]]+$ ]]; then
-              printf '%s' "$r"; return 0
-            fi
-            printf '  litterbox: %s\n' "${r:-<空>}" >&2
-            return 1
-          }
-
-          try_tmpfiles() {
-            local r url
-            r="$(curl -sS --retry 1 --connect-timeout 15 --max-time 240 -A "$UA" \
-              -F "file=@$ZIP" 'https://tmpfiles.org/api/v1/upload' 2>/dev/null || true)"
-            url="$(printf '%s' "$r" | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"]["url"])' 2>/dev/null || true)"
-            if [[ -n "$url" ]]; then
-              printf '%s' "$url" | sed 's#tmpfiles\.org/#tmpfiles.org/dl/#'
-              return 0
-            fi
-            printf '  tmpfiles.org: %s\n' "${r:0:160}" >&2
-            return 1
-          }
-
-          echo "上传 $ZIP_NAME（$(du -h "$ZIP" | cut -f1)）"
-          url="" ; provider=""
-          for fn in try_litterbox try_tmpfiles; do
-            url="$($fn || true)"
-            if [[ -n "$url" ]]; then provider="$fn"; break; fi
-          done
-
-          if [[ -n "$url" ]]; then
-            provider="${provider#try_}"
-            echo "上传成功（$provider）: $url"
-            echo "DOWNLOAD_URL=$url" >> "$GITHUB_ENV"
-            echo "DOWNLOAD_PROVIDER=$provider" >> "$GITHUB_ENV"
-            printf '%s\n' "$url" > "$GITHUB_WORKSPACE/output-url.txt"
-          else
-            echo "::warning title=所有中转平台均上传失败::产物仍可从 Artifacts 下载"
-            echo "DOWNLOAD_URL=" >> "$GITHUB_ENV"
-            echo "DOWNLOAD_PROVIDER=" >> "$GITHUB_ENV"
-          fi
-
-      - name: Upload artifact backup
-        if: env.OUTPUT_TARGET != 'litterbox'
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: output-${{ env.REQUEST_ID }}-ubuntu
-          path: |
-            ${{ env.ZIP }}
-            output-url.txt
-            build.log
+          name: output-${{ env.REQUEST_ID }}-ubuntu-${{ steps.detect.outputs.type }}
+          path: ${{ env.STAGE }}
           retention-days: 7
           if-no-files-found: error
 
@@ -416,16 +327,13 @@ jobs:
             echo "| 项目类型 | ${PROJECT_TYPE_RESOLVED:-未判定} |"
             echo "| 状态 | $status |"
             echo "| 源码包 | ${SRC_URL:-（未提供）} |"
-            echo "| 产物包 | \`${ZIP_NAME:-未生成}\` ${ZIP_SIZE:+（$ZIP_SIZE）} |"
-            echo "| 下载链接 | ${DOWNLOAD_URL:-Artifacts（运行页底部）} |"
+            echo "| 产物 | ${STAGE_FILES:-0} 个文件，${STAGE_SIZE:-—} |"
+            echo "| Artifact | \`output-$REQUEST_ID-ubuntu-${PROJECT_TYPE_RESOLVED:-unknown}\`（保留 7 天） |"
             echo
-            if [[ -n "${DOWNLOAD_URL:-}" ]]; then
-              echo "**下载：** <$DOWNLOAD_URL>（${DOWNLOAD_PROVIDER:-文件中转}，保留 $KEEP_HOURS）"
-              echo
-            fi
-            if [[ "$OUTPUT_TARGET" != "litterbox" ]]; then
-              echo "产物：本次运行页底部 \`output-$REQUEST_ID-ubuntu\` Artifacts（保留 7 天）。"
-            fi
+            echo "取回产物：运行页底部下载该 Artifact，或"
+            echo '```'
+            echo "gh run download $GITHUB_RUN_ID -R $GITHUB_REPOSITORY -n output-$REQUEST_ID-ubuntu-${PROJECT_TYPE_RESOLVED:-unknown} -D out"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "$status" != 'success' ]]; then
